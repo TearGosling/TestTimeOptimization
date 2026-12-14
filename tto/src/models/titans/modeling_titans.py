@@ -240,13 +240,15 @@ class TitansCache:
         self.max_batch_size = max_batch_size
         self.batch_caches: Optional[list[Optional["TitansCache"]]] = None
         self.memory_weights: list[Optional[list[torch.Tensor]]] = [None for _ in range(config.num_hidden_layers)]
-        self.memory_biases: list[Optional[list[torch.Tensor]]] = [None for _ in range(config.num_hidden_layers)]
+        self.memory_biases: Optional[list[Optional[list[torch.Tensor]]]] = (
+            [None] * config.num_hidden_layers if config.memory_use_bias else None
+        )
         self.memory_surprise_weights: list[Optional[list[torch.Tensor]]] = [
             None for _ in range(config.num_hidden_layers)
         ]
-        self.memory_surprise_biases: list[Optional[list[torch.Tensor]]] = [
-            None for _ in range(config.num_hidden_layers)
-        ]
+        self.memory_surprise_biases: Optional[list[Optional[list[torch.Tensor]]]] = (
+            [None] * config.num_hidden_layers if config.memory_use_bias else None
+        )
         self.memory_chunk_states: list[Optional[dict[str, list[torch.Tensor]]]] = [
             None for _ in range(config.num_hidden_layers)
         ]
@@ -288,9 +290,9 @@ class TitansCache:
             return None
         return {
             "weights": weights,
-            "biases": self.memory_biases[layer_idx],
+            "biases": self.memory_biases[layer_idx] if self.memory_biases is not None else [],
             "surprise_weights": self.memory_surprise_weights[layer_idx],
-            "surprise_biases": self.memory_surprise_biases[layer_idx],
+            "surprise_biases": self.memory_surprise_biases[layer_idx] if self.memory_surprise_biases is not None else [],
         }
 
     def set_memory_state(self, layer_idx: int, state: dict[str, list[torch.Tensor]], detach: bool = True) -> None:
@@ -298,9 +300,10 @@ class TitansCache:
             return [value.detach() if detach else value for value in values]
 
         self.memory_weights[layer_idx] = maybe_detach(state["weights"])
-        self.memory_biases[layer_idx] = maybe_detach(state["biases"])
         self.memory_surprise_weights[layer_idx] = maybe_detach(state["surprise_weights"])
-        self.memory_surprise_biases[layer_idx] = maybe_detach(state["surprise_biases"])
+        if self.memory_biases is not None:
+            self.memory_biases[layer_idx] = maybe_detach(state["biases"])
+            self.memory_surprise_biases[layer_idx] = maybe_detach(state["surprise_biases"])
 
     def get_conv_state(
         self,
@@ -365,7 +368,9 @@ class TitansCache:
             "memory_chunk_states", "memory_chunk_inputs", "mac_segment_states", "mac_segment_inputs",
             "key_cache", "value_cache",
         ):
-            setattr(selected, name, getattr(self, name).copy())
+            values = getattr(self, name)
+            if values is not None:
+                setattr(selected, name, values.copy())
         selected.memory_conv_states = {name: states.copy() for name, states in self.memory_conv_states.items()}
         selected.attention_conv_states = {name: states.copy() for name, states in self.attention_conv_states.items()}
         selected.reorder_cache(indices)
@@ -439,12 +444,13 @@ class TitansNeuralMemory(nn.Module):
         self.memory_dims = dims
 
         self.weights = nn.ParameterList()
-        self.biases = nn.ParameterList()
+        self.biases = nn.ParameterList() if config.memory_use_bias else None
         for in_dim, out_dim in zip(dims[:-1], dims[1:]):
             # Used to be torch.empty for self.weights but there's some sort of weird initialization bug
             # where the weights never actually get filled. Hacky fix until I figure it out.
             self.weights.append(nn.Parameter(torch.randn(self.num_heads, in_dim, out_dim) * self.config.initializer_range))
-            self.biases.append(nn.Parameter(torch.zeros(self.num_heads, 1, out_dim)))
+            if self.biases is not None:
+                self.biases.append(nn.Parameter(torch.zeros(self.num_heads, 1, out_dim)))
 
     def initial_state(
         self,
@@ -454,7 +460,10 @@ class TitansNeuralMemory(nn.Module):
     ) -> dict[str, list[torch.Tensor]]:
         dtype = self.weights[0].dtype if dtype is None else dtype
         weights = [weight.to(device=device, dtype=dtype).unsqueeze(0).expand(batch_size, -1, -1, -1).clone() for weight in self.weights]
-        biases = [bias.to(device=device, dtype=dtype).unsqueeze(0).expand(batch_size, -1, -1, -1).clone() for bias in self.biases]
+        biases = (
+            [bias.to(device=device, dtype=dtype).unsqueeze(0).expand(batch_size, -1, -1, -1).clone() for bias in self.biases]
+            if self.biases is not None else []
+        )
         return {
             "weights": weights,
             "biases": biases,
@@ -521,15 +530,17 @@ class TitansNeuralMemory(nn.Module):
         acts = [inputs]
         preacts = []
         hidden = inputs
-        for idx, (weight, bias) in enumerate(zip(weights, biases)):
-            hidden = torch.einsum("bhki,bhio->bhko", hidden, weight) + bias
+        for idx, weight in enumerate(weights):
+            hidden = torch.einsum("bhki,bhio->bhko", hidden, weight)
+            if biases:
+                hidden = hidden + biases[idx]
             preacts.append(hidden)
             if idx != len(weights) - 1:
                 hidden = self.act_fn(hidden)
             acts.append(hidden)
         if self.config.memory_residual:
             hidden = inputs + hidden
-            
+
         return hidden, acts, preacts
 
     def _gradient_factors(
@@ -616,26 +627,28 @@ class TitansNeuralMemory(nn.Module):
                 gamma_last * state["weights"][idx] + sigma_last * state["surprise_weights"][idx]
                 - torch.einsum("bhki,bhko->bhio", acts[idx], weight_delta)
             )
-            next_surprise_biases.append(
-                eta_last * state["surprise_biases"][idx] - surprise_delta.sum(dim=2, keepdim=True)
-            )
-            next_biases.append(
-                gamma_last * state["biases"][idx] + sigma_last * state["surprise_biases"][idx]
-                - weight_delta.sum(dim=2, keepdim=True)
-            )
+            if self.biases is not None:
+                next_surprise_biases.append(
+                    eta_last * state["surprise_biases"][idx] - surprise_delta.sum(dim=2, keepdim=True)
+                )
+                next_biases.append(
+                    gamma_last * state["biases"][idx] + sigma_last * state["surprise_biases"][idx]
+                    - weight_delta.sum(dim=2, keepdim=True)
+                )
 
         if output_after_update:
             hidden = queries
             gamma_col = gamma_prod.unsqueeze(-1)
             sigma_col = sigma.unsqueeze(-1)
             for idx, delta in enumerate(deltas):
-                base = torch.einsum("bhki,bhio->bhko", hidden, state["weights"][idx]) + state["biases"][idx]
-                momentum = (
-                    torch.einsum("bhki,bhio->bhko", hidden, state["surprise_weights"][idx])
-                    + state["surprise_biases"][idx]
-                )
-                # The +1 folds the bias gradient into the same dual contraction.
-                similarities = torch.einsum("bhki,bhji->bhkj", hidden, acts[idx]) + 1.0
+                base = torch.einsum("bhki,bhio->bhko", hidden, state["weights"][idx])
+                momentum = torch.einsum("bhki,bhio->bhko", hidden, state["surprise_weights"][idx])
+                similarities = torch.einsum("bhki,bhji->bhkj", hidden, acts[idx])
+                if self.biases is not None:
+                    base = base + state["biases"][idx]
+                    momentum = momentum + state["surprise_biases"][idx]
+                    # The +1 folds the bias gradient into the same dual contraction.
+                    similarities = similarities + 1.0
                 hidden = gamma_col * base + sigma_col * momentum - (weight_coeff * similarities) @ delta
                 if idx != len(deltas) - 1:
                     hidden = self.act_fn(hidden)
@@ -679,13 +692,15 @@ class TitansNeuralMemory(nn.Module):
                     grad_w = torch.einsum("bhki,bhko->bhio", acts[idx], deltas[idx])
                     s_w = s_w - theta[:, :, token_idx].view(*theta.shape[:2], 1, 1) * grad_w
                     w = (1.0 - alpha[:, :, token_idx]).view(*alpha.shape[:2], 1, 1) * cur_state["weights"][idx] + s_w
-                    s_b = eta[:, :, token_idx].view(*eta.shape[:2], 1, 1) * cur_state["surprise_biases"][idx]
-                    s_b = s_b - theta[:, :, token_idx].view(*theta.shape[:2], 1, 1) * deltas[idx]
-                    b = (1.0 - alpha[:, :, token_idx]).view(*alpha.shape[:2], 1, 1) * cur_state["biases"][idx] + s_b
                     next_state["weights"].append(w)
-                    next_state["biases"].append(b)
                     next_state["surprise_weights"].append(s_w)
-                    next_state["surprise_biases"].append(s_b)
+
+                    if self.biases is not None:
+                        s_b = eta[:, :, token_idx].view(*eta.shape[:2], 1, 1) * cur_state["surprise_biases"][idx]
+                        s_b = s_b - theta[:, :, token_idx].view(*theta.shape[:2], 1, 1) * deltas[idx]
+                        b = (1.0 - alpha[:, :, token_idx]).view(*alpha.shape[:2], 1, 1) * cur_state["biases"][idx] + s_b
+                        next_state["biases"].append(b)
+                        next_state["surprise_biases"].append(s_b)
                 if output_after_update:
                     cur_state = next_state
                 output = self._mlp_forward(q, cur_state["weights"], cur_state["biases"])[0]
@@ -1303,8 +1318,9 @@ class TitansPreTrainedModel(PreTrainedModel):
         if isinstance(module, TitansNeuralMemory):
             for weight in module.weights:
                 init.normal_(weight, mean=0.0, std=std)
-            for bias in module.biases:
-                init.zeros_(bias)
+            if module.biases is not None:
+                for bias in module.biases:
+                    init.zeros_(bias)
             if module.control_proj.bias is not None and not getattr(
                 module.control_proj.bias, "_is_hf_initialized", False
             ):

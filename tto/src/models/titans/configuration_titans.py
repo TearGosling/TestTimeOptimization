@@ -70,6 +70,8 @@ class TitansConfig(PreTrainedConfig):
             Chunk size used by the paper's parallel inner-loop training rule.
         memory_residual (`bool`, *optional*, defaults to `True`):
             Whether to use a residual connection in the memory MLP.
+        memory_use_bias (`bool`, *optional*, defaults to `False`):
+            Whether to use bias terms in the memory MLP.
         mac_segment_size (`int`, *optional*):
             Segment size used by Memory as a Context. Defaults to
             `memory_chunk_size`.
@@ -126,6 +128,7 @@ class TitansConfig(PreTrainedConfig):
         memory_activation: str = "silu",
         memory_chunk_size: int = 16,
         memory_residual: bool = True,
+        memory_use_bias: bool = False,
         mac_segment_size: int | None = None,
         persistent_memory_tokens: int = 4,
         sliding_window: int | None = 256,
@@ -177,6 +180,7 @@ class TitansConfig(PreTrainedConfig):
         self.memory_activation = memory_activation
         self.memory_chunk_size = memory_chunk_size
         self.memory_residual = memory_residual
+        self.memory_use_bias = memory_use_bias
         self.mac_segment_size = memory_chunk_size if mac_segment_size is None else mac_segment_size
         self.persistent_memory_tokens = persistent_memory_tokens
         self.sliding_window = sliding_window

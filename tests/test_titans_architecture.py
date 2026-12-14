@@ -8,7 +8,7 @@ from tto import TitansConfig, TitansForCausalLM
 
 
 class TitansArchitectureTests(unittest.TestCase):
-    def make_model(self, variant, *, parallel=True, persistent=2):
+    def make_model(self, variant, *, parallel=True, persistent=2, **memory_options):
         torch.manual_seed(2401)
         config = TitansConfig(
             vocab_size=32, hidden_size=16, intermediate_size=24,
@@ -17,7 +17,7 @@ class TitansArchitectureTests(unittest.TestCase):
             memory_num_layers=2, memory_chunk_size=3, mac_segment_size=4,
             persistent_memory_tokens=persistent, sliding_window=3,
             qkv_conv_kernel=3, variant=variant,
-            use_parallel_memory_training=parallel,
+            use_parallel_memory_training=parallel, **memory_options,
         )
         return TitansForCausalLM(config).eval()
 
@@ -92,6 +92,27 @@ class TitansArchitectureTests(unittest.TestCase):
                     observed = model(next_ids, past_key_values=prompt.past_key_values, use_cache=True).logits
                     expected = model(torch.cat([ids[order], next_ids], dim=1), use_cache=False).logits[:, -2:]
                     self.assert_logits_close(observed, expected)
+
+    @torch.no_grad()
+    def test_reordered_dense_cache_can_continue_with_padding_with_or_without_bias(self):
+        ids = torch.tensor([[4, 5], [6, 7]])
+        order = torch.tensor([1, 0, 1])
+        next_ids = torch.tensor([[8, 0], [9, 10], [0, 11]])
+        suffix_mask = next_ids.ne(0)
+        for variant in ("lmm", "mac"):
+            for use_bias in (False, True):
+                with self.subTest(variant=variant, use_bias=use_bias):
+                    memory_options = {"memory_use_bias": True} if use_bias else {}
+                    model = self.make_model(variant, persistent=0, **memory_options)
+                    cache = model(ids, use_cache=True).past_key_values
+                    cache.reorder_cache(order)
+                    observed = model(next_ids, attention_mask=suffix_mask, past_key_values=cache,
+                                     use_cache=True).logits
+                    for row, source in enumerate(order):
+                        whole = torch.cat((ids[source], next_ids[row, suffix_mask[row]]))
+                        expected = model(whole[None], use_cache=False).logits
+                        actual = observed[row:row + 1, suffix_mask[row]]
+                        self.assert_logits_close(actual, expected[:, ids.shape[1]:])
 
     def test_padded_training_preserves_outer_gradients_with_checkpointing(self):
         ids = torch.tensor([[0, 4, 5, 6, 7], [8, 9, 10, 0, 0]])

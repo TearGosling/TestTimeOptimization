@@ -130,6 +130,31 @@ class TitansCompatibilityTests(unittest.TestCase):
                 )
 
     @torch.no_grad()
+    def test_memory_bias_checkpoint_preserves_opt_in_and_learned_values(self):
+        ids = torch.tensor([[4, 5, 6, 7, 8]])
+        for options in ({}, {"memory_use_bias": True}):
+            use_bias = bool(options)
+            with self.subTest(use_bias=use_bias), tempfile.TemporaryDirectory() as directory:
+                model = self.make_model(**options)
+                memory = model.model.layers[0].memory
+                if use_bias:
+                    for bias in memory.biases:
+                        bias.fill_(0.125)
+                expected = model(ids, use_cache=False).logits
+                model.save_pretrained(directory)
+                restored = AutoModelForCausalLM.from_pretrained(
+                    directory, local_files_only=True, attn_implementation="eager",
+                ).eval()
+                self.assertIs(restored.config.memory_use_bias, use_bias)
+                restored_memory = restored.model.layers[0].memory
+                bias_params = [value for name, value in restored_memory.named_parameters()
+                               if name.startswith("biases.")]
+                self.assertEqual(len(bias_params), len(memory.weights) if use_bias else 0)
+                for parameter in bias_params:
+                    torch.testing.assert_close(parameter, torch.full_like(parameter, 0.125))
+                torch.testing.assert_close(restored(ids, use_cache=False).logits, expected)
+
+    @torch.no_grad()
     def test_linear_rope_scales_attention_positions(self):
         default = self.make_model()
         scaled = self.make_model(rope_parameters={"rope_type": "linear", "factor": 2.0})

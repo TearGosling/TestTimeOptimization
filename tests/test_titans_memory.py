@@ -16,41 +16,42 @@ def memory_read(inputs, weights, biases, activation, residual):
     """Independent memory MLP, including the residual in the loss prediction."""
     functions = {"silu": F.silu, "gelu": F.gelu, "relu": F.relu, "tanh": torch.tanh}
     hidden = inputs
-    for layer, (weight, bias) in enumerate(zip(weights, biases)):
-        hidden = torch.matmul(hidden, weight) + bias
+    for layer, weight in enumerate(weights):
+        hidden = torch.matmul(hidden, weight)
+        if biases:
+            hidden = hidden + biases[layer]
         if layer + 1 < len(weights):
             hidden = functions[activation](hidden)
     return hidden + inputs if residual else hidden
 
 
 def chunk_oracle(queries, keys, values, theta, eta, alpha, state, *, activation,
-                 residual, loss_scale, update, output_after_update):
-    """Differentiate each token's loss at W_start, then recur explicitly."""
+                 residual, loss_scale, update, output_after_update, online=False):
+    """Differentiate each token's loss at the chunk start or preceding state."""
     if not update:
         return memory_read(queries, state["weights"], state["biases"],
                            activation, residual), state
 
-    parameters = tuple(state["weights"] + state["biases"])
-    layers = len(state["weights"])
     current = state
     outputs = []
     for token in range(queries.shape[2]):
-        prediction = memory_read(keys[:, :, token:token + 1], state["weights"],
-                                 state["biases"], activation, residual)
+        boundary = current if online else state
+        parameters = tuple(boundary["weights"] + boundary["biases"])
+        prediction = memory_read(keys[:, :, token:token + 1], boundary["weights"],
+                                 boundary["biases"], activation, residual)
         loss = 0.5 * loss_scale * (prediction - values[:, :, token:token + 1]).square().sum()
-        gradients = torch.autograd.grad(loss, parameters, create_graph=True)
+        gradients = iter(torch.autograd.grad(loss, parameters, create_graph=True))
         rate = theta[:, :, token, None, None]
         momentum = eta[:, :, token, None, None]
         retention = 1.0 - alpha[:, :, token, None, None]
         following = {key: [] for key in STATE_KEYS}
-        for layer in range(layers):
-            for name, gradient in (("weights", gradients[layer]),
-                                   ("biases", gradients[layers + layer])):
-                surprise_name = "surprise_" + name
-                surprise = momentum * current[surprise_name][layer] - rate * gradient
+        for name in ("weights", "biases"):
+            surprise_name = "surprise_" + name
+            for value, previous in zip(current[name], current[surprise_name]):
+                surprise = momentum * previous - rate * next(gradients)
                 following[surprise_name].append(surprise)
-                following[name].append(retention * current[name][layer] + surprise)
-        read_state = following if output_after_update else state
+                following[name].append(retention * value + surprise)
+        read_state = following if output_after_update else boundary
         outputs.append(memory_read(queries[:, :, token:token + 1],
                                    read_state["weights"], read_state["biases"],
                                    activation, residual))
@@ -60,7 +61,7 @@ def chunk_oracle(queries, keys, values, theta, eta, alpha, state, *, activation,
 
 class TitansMemoryRegressionTests(unittest.TestCase):
     def make_case(self, layers=2, activation="silu", residual=True, length=4,
-                  dtype=torch.float64, gate_kind="ordinary"):
+                  dtype=torch.float64, gate_kind="ordinary", use_bias=True):
         config = TitansConfig(
             hidden_size=6, intermediate_size=9, num_hidden_layers=1,
             num_attention_heads=2, memory_num_heads=2, memory_head_dim=3,
@@ -69,6 +70,7 @@ class TitansMemoryRegressionTests(unittest.TestCase):
             memory_loss_scale=0.7, memory_chunk_size=length,
             variant="lmm",
             use_memory_convolution=False, use_attention_convolution=False,
+            **({"memory_use_bias": True} if use_bias else {}),
         )
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(831)
@@ -105,9 +107,11 @@ class TitansMemoryRegressionTests(unittest.TestCase):
         dimensions = [3] + [5] * (layers - 1) + [3]
         for input_width, output_width in zip(dimensions[:-1], dimensions[1:]):
             state["weights"].append(normal((2, 2, input_width, output_width), 0.3))
-            state["biases"].append(normal((2, 2, 1, output_width), 0.25))
+            if use_bias:
+                state["biases"].append(normal((2, 2, 1, output_width), 0.25))
             state["surprise_weights"].append(normal((2, 2, input_width, output_width), 0.08))
-            state["surprise_biases"].append(normal((2, 2, 1, output_width), 0.06))
+            if use_bias:
+                state["surprise_biases"].append(normal((2, 2, 1, output_width), 0.06))
         return memory, inputs + gates, state
 
     @staticmethod
@@ -137,11 +141,9 @@ class TitansMemoryRegressionTests(unittest.TestCase):
                                           expected_leaves, *, dtype):
         tolerance = {"rtol": 2e-9, "atol": 2e-10} if dtype == torch.float64 else {
             "rtol": 3e-4, "atol": 3e-5}
+        torch.testing.assert_close(actual, expected, **tolerance)
         actual_tensors = self.result_tensors(actual)
         expected_tensors = self.result_tensors(expected)
-        for index, (observed, reference) in enumerate(zip(actual_tensors, expected_tensors)):
-            with self.subTest(result_tensor=index):
-                torch.testing.assert_close(observed, reference, **tolerance)
         actual_gradients = torch.autograd.grad(self.objective(actual_tensors), actual_leaves,
                                                allow_unused=True)
         expected_gradients = torch.autograd.grad(self.objective(expected_tensors), expected_leaves,
@@ -154,16 +156,17 @@ class TitansMemoryRegressionTests(unittest.TestCase):
             with self.subTest(outer_gradient=index):
                 torch.testing.assert_close(observed, reference, **tolerance)
 
-    def compare_oracle(self, *, update=True, output_after_update=True, **case_options):
+    def compare_oracle(self, *, update=True, output_after_update=True, online=False, **case_options):
         memory, inputs, state = self.make_case(**case_options)
         actual_inputs, actual_state, actual_leaves = self.clone_case(inputs, state)
         expected_inputs, expected_state, expected_leaves = self.clone_case(inputs, state)
-        actual = memory._parallel_chunk(*actual_inputs, actual_state, update=update,
-                                        output_after_update=output_after_update)
+        scan = memory._sequential_chunk if online else memory._parallel_chunk
+        actual = scan(*actual_inputs, actual_state, update=update,
+                      output_after_update=output_after_update)
         expected = chunk_oracle(
             *expected_inputs, expected_state, activation=memory.config.memory_activation,
             residual=memory.config.memory_residual, loss_scale=memory.config.memory_loss_scale,
-            update=update, output_after_update=output_after_update,
+            update=update, output_after_update=output_after_update, online=online,
         )
         self.assert_result_and_outer_gradients(actual, expected, actual_leaves,
                                                expected_leaves, dtype=inputs[0].dtype)
@@ -178,12 +181,20 @@ class TitansMemoryRegressionTests(unittest.TestCase):
                             self.compare_oracle(layers=layers, activation=activation,
                                                 residual=residual, output_after_update=after)
 
+    def test_both_bias_settings_match_autograd_with_both_update_rules(self):
+        for online in (False, True):
+            for after in (False, True):
+                for use_bias in (False, True):
+                    with self.subTest(online=online, output_after_update=after, use_bias=use_bias):
+                        self.compare_oracle(use_bias=use_bias, online=online, output_after_update=after)
+
     def test_no_update_preserves_state_and_ignores_learning_inputs(self):
         for after in (False, True):
             for residual in (False, True):
-                with self.subTest(output_after_update=after, residual=residual):
-                    self.compare_oracle(layers=3, activation="gelu", residual=residual,
-                                        update=False, output_after_update=after)
+                for use_bias in (False, True):
+                    with self.subTest(output_after_update=after, residual=residual, use_bias=use_bias):
+                        self.compare_oracle(layers=3, activation="gelu", residual=residual, use_bias=use_bias,
+                                            update=False, output_after_update=after)
 
     def test_exact_gate_resets_preserve_values_and_boundary_derivatives(self):
         for layers in (1, 3):

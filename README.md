@@ -65,6 +65,10 @@ over multiple generated answers, are outside the current implementations.
 Titans variants are the memory-only Long-term Memory Module (LMM), Memory as a
 Context (MAC), Memory as a Gate (MAG), and Memory as a Layer (MAL).
 
+The adaptive memory MLP is bias-free by default. Set `model.memory_use_bias`
+to `true` to train with biases. When resuming a checkpoint that contains memory
+MLP biases, make sure its `config.json` sets `memory_use_bias` to `true`.
+
 MAG and MAC combine normalized attention and memory outputs through a two-input
 gate, with the block residual added outside that gate. Separate pre-norms prepare
 memory inputs and the full attention context, including prefixes. MAC retrieves
